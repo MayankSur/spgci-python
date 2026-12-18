@@ -50,8 +50,12 @@ class TransientServerError(Exception):
     """Raised when an API request fails with a retryable server error."""
 
 
+class _TokenRefreshedError(AuthError):
+    """Raised after a credentials-issued token was refreshed; the request is retried."""
+
+
 _auth_retry = retry(
-    retry=retry_if_exception_type(AuthError),
+    retry=retry_if_exception_type(_TokenRefreshedError),
     reraise=True,
     stop=stop_after_attempt(2),
 )
@@ -212,54 +216,28 @@ def _record_call(
             del _call_log[: len(_call_log) - _MAX_CALL_LOG_ENTRIES]
 
 
-def _clear_config_token_best_effort() -> None:
-    """
-    Best-effort clearing of any token stored in spgci.config if present.
-
-    This is intentionally defensive because different versions of the config
-    module may store the token differently.
-    """
-    try:
-        if hasattr(spgci.config, "set_token") and callable(
-            getattr(spgci.config, "set_token")
-        ):
-            spgci.config.set_token(None)  # type: ignore[attr-defined]
-            return
-
-        if hasattr(spgci.config, "_token"):
-            setattr(spgci.config, "_token", None)
-            return
-
-        if hasattr(spgci.config, "token"):
-            setattr(spgci.config, "token", None)
-            return
-    except Exception:
-        # If config does not allow mutation, ignore it. The auth cache is still
-        # cleared separately.
-        return
-
-
 def _get_token_threadsafe(force_refresh: bool = False) -> str:
     """
     Acquire an authentication token with single-flight refresh behavior.
 
-    If a token is already available in config and a refresh was not requested,
-    it is returned immediately. Otherwise, token refresh is protected by a
-    lock so concurrent requests do not stampede the authentication service.
+    A caller-supplied token (``set_token()`` or ``SPGCI_TOKEN``) is always
+    returned as-is and is never replaced by a token issued from the
+    process-wide username and password. Otherwise, token acquisition and
+    refresh are protected by a lock so concurrent requests do not stampede
+    the authentication service.
     """
-    if not force_refresh:
-        token = spgci.config.get_token()
-        if token is not None:
-            return token
+    token = spgci.config.get_token()
+    if token is not None:
+        if force_refresh:
+            raise AuthError(
+                "Caller-supplied token was rejected; refusing to fall back to "
+                "process-wide credentials"
+            )
+        return token
 
     with _token_lock:
-        if not force_refresh:
-            token = spgci.config.get_token()
-            if token is not None:
-                return token
-
-        get_token.cache_clear()
-        _clear_config_token_best_effort()
+        if force_refresh:
+            get_token.cache_clear()
 
         return spgci.auth.get_token(
             spgci.config.username,
@@ -268,6 +246,19 @@ def _get_token_threadsafe(force_refresh: bool = False) -> str:
             getattr(spgci.config, "auth_path", "/auth/api"),
         )
 
+
+def _handle_unauthorized(response: requests.Response, caller_token: bool) -> None:
+    """
+    Handle a 401/403 response.
+
+    A rejected caller-supplied token fails closed. Only a token issued from the
+    process-wide username and password is refreshed and the request retried.
+    """
+    _raise_if_not_entitled(response)
+    if caller_token:
+        raise AuthError(f"Unauthorized: HTTP {response.status_code}")
+    _get_token_threadsafe(force_refresh=True)
+    raise _TokenRefreshedError("Unauthorized (token refreshed); retrying request")
 
 
 def _request_timeout_seconds() -> float:
@@ -309,6 +300,7 @@ def _get(
 ) -> requests.Response:
     headers = {"User-Agent": f"spgci-py/{spgci.config.version}"}
 
+    caller_token = spgci.config.get_token() is not None
     token = _get_token_threadsafe(force_refresh=False)
     headers["Authorization"] = f"Bearer {token}"
 
@@ -334,9 +326,7 @@ def _get(
     _record_call(url, response.status_code, start_unix, start_perf, params)
 
     if response.status_code in (401, 403):
-        _raise_if_not_entitled(response)
-        _get_token_threadsafe(force_refresh=True)
-        raise AuthError("Unauthorized (token refreshed); retrying request")
+        _handle_unauthorized(response, caller_token)
 
     if response.status_code == 429:
         remaining_daily_requests = int(
@@ -372,6 +362,7 @@ def _post(
         "accept": "application/json",
     }
 
+    caller_token = spgci.config.get_token() is not None
     token = _get_token_threadsafe(force_refresh=False)
     headers["Authorization"] = f"Bearer {token}"
 
@@ -397,9 +388,7 @@ def _post(
     _record_call(url, response.status_code, start_unix, start_perf, body)
 
     if response.status_code in (401, 403):
-        _raise_if_not_entitled(response)
-        _get_token_threadsafe(force_refresh=True)
-        raise AuthError("Unauthorized (token refreshed); retrying request")
+        _handle_unauthorized(response, caller_token)
 
     if response.status_code == 429:
         remaining_daily_requests = int(
